@@ -18,11 +18,46 @@ head.push('<style>.pdf-link{position:fixed;top:1rem;right:1rem;padding:.45rem .8
 html = html.replace(/<time datetime="(\d{4})">[^<]*<\/time>/g, '<time datetime="$1">$1</time>');
 if (/<time datetime="\d{4}">[A-Za-z]/.test(html)) throw new Error('postbuild: year-only date still shows a month');
 
-// The theme's <time-duration> element computes tenure in the browser. With year-only dates it
-// counts from January 1st and adds overlapping roles together, so it overstates tenure. Remove it.
-html = html.replace(/<time-duration[^>]*><\/time-duration>/g, '');
-html = html.replace(/<script>[^<]*customElements\.define\('time-duration'[^<]*<\/script>/g, '');
-if (html.includes('time-duration dates=')) throw new Error('postbuild: tenure element still present');
+// The theme's <time-duration> element computes tenure in the browser, but it treats a year-only
+// date as January 1st and adds overlapping roles together. Replace it with a correct version:
+//  - year-only dates count whole years; full dates (YYYY-MM or YYYY-MM-DD) count years and months
+//  - a company total spans the earliest start to the latest end, so overlapping roles aren't double counted
+const TENURE_SCRIPT = `<script type="module">
+const parse = (d) => {
+  if (!d) { const n = new Date(); return { y: n.getFullYear(), m: n.getMonth() + 1, day: n.getDate(), exact: true, now: true }; }
+  const [y, m, day] = d.split('-').map(Number);
+  return { y, m: m || null, day: day || 1, exact: Boolean(m) };
+};
+const key = (p) => p.y * 12 + (p.m || 1);
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+function span(start, end) {
+  if (start.exact && end.exact) {
+    let months = (end.y - start.y) * 12 + (end.m - start.m);
+    const endMonthDays = new Date(end.y, end.m, 0).getDate(); // a start on the 31st completes a month on the 30th in a 30-day month
+    if (end.day < Math.min(start.day, endMonthDays)) months -= 1;
+    months = Math.max(0, months);
+    const y = Math.floor(months / 12), m = months % 12;
+    return [y && plural(y, 'yr'), m && plural(m, 'mo')].filter(Boolean).join(' ') || 'less than 1 mo';
+  }
+  const y = end.y - start.y;
+  return y > 0 ? plural(y, 'yr') : 'less than 1 yr';
+}
+class TimeDuration extends HTMLElement {
+  connectedCallback() {
+    const parts = (this.getAttribute('dates') || '').split('|');
+    const ranges = [];
+    for (let i = 0; i < parts.length; i += 2) if (parts[i]) ranges.push([parse(parts[i]), parse(parts[i + 1])]);
+    if (!ranges.length) return this.remove();
+    const start = ranges.reduce((a, r) => (key(r[0]) < key(a) ? r[0] : a), ranges[0][0]);
+    const end = ranges.reduce((a, r) => (r[1].now || key(r[1]) > key(a) ? r[1] : a), ranges[0][1]);
+    this.textContent = span(start, end);
+  }
+}
+customElements.define('time-duration', TimeDuration);
+</script>`;
+const themeScript = /<script type="module">(?:(?!<\/script>)[\s\S])*customElements\.define\(['"]time-duration['"](?:(?!<\/script>)[\s\S])*<\/script>/;
+if (!themeScript.test(html)) throw new Error('postbuild: theme tenure script not found');
+html = html.replace(themeScript, TENURE_SCRIPT);
 
 html = html.replace('</head>', head.join('\n') + '\n</head>');
 html = html.replace(/<body([^>]*)>/, '<body$1>\n<a class="pdf-link" href="Jared-Allen-Resume.pdf" download>Download PDF</a>');
